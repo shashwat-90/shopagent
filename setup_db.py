@@ -212,6 +212,21 @@ def create_database():
     conn.commit()
     conn.close()
     print(f"Database created at: {DB_PATH}")
+def ensure_database():
+    """Initialize and seed store.db only if the database or products table is missing/empty."""
+    needs_seed = not os.path.exists(DB_PATH)
+    if not needs_seed:
+        try:
+            with sqlite3.connect(DB_PATH) as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT COUNT(*) FROM products")
+                if cur.fetchone()[0] == 0:
+                    needs_seed = True
+        except sqlite3.Error:
+            needs_seed = True
+
+    if needs_seed:
+        create_database()
 
 
 if __name__ == "__main__":
