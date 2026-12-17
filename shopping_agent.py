@@ -5,6 +5,7 @@ import re
 import sqlite3
 from typing import Any, Optional
 
+import requests
 from dotenv import load_dotenv
 from langchain.agents import create_agent
 from langchain.tools import tool
@@ -19,6 +20,43 @@ load_dotenv()
 DB_PATH = os.path.join(os.path.dirname(__file__), "store.db")
 DEFAULT_TEXT_MODEL = "openai/gpt-oss-120b"
 DEFAULT_VISION_MODEL = "qwen/qwen3.8-27b"
+
+# Verified e-commerce platforms (India + Global)
+VERIFIED_PLATFORMS = (
+    "amazon",
+    "flipkart",
+    "nykaa",
+    "croma",
+    "reliance digital",
+    "tata cliq",
+    "myntra",
+    "ajio",
+    "meesho",
+    "jiomart",
+    "bigbasket",
+    "blinkit",
+    "zepto",
+    "vijay sales",
+    "snapdeal",
+    "firstcry",
+    "purplle",
+    "tira",
+    "decathlon",
+    "walmart",
+    "target",
+    "best buy",
+    "sephora",
+    "ulta",
+    "costco",
+    "apple",
+    "samsung",
+    "philips",
+    "dyson",
+    "nike",
+    "adidas",
+    "ikea",
+    "ebay",
+)
 
 
 def extract_text(content: Any) -> str:
@@ -47,6 +85,22 @@ def _get_api_key() -> str:
             "GROQ_API_KEY is not set. Add it to your .env file locally or Streamlit Secrets in deployment."
         )
     return api_key
+
+
+def _parse_numeric_price(price_str: str) -> Optional[float]:
+    """Extract a float from formatted prices like '₹2,499.00' or '$49.99'."""
+    if not price_str:
+        return None
+    cleaned = re.sub(r"[^\d.]", "", str(price_str))
+    try:
+        return float(cleaned) if cleaned else None
+    except ValueError:
+        return None
+
+
+def _is_verified_merchant(source_name: str) -> bool:
+    s = (source_name or "").lower()
+    return any(platform in s for platform in VERIFIED_PLATFORMS)
 
 
 def _get_vision_llm() -> ChatGroq:
@@ -90,7 +144,8 @@ def search_products(
     min_rating: Optional[float] = None,
 ) -> str:
     """
-    Search the product database by keyword (matched against name, description, and category).
+    Search the local demo store SQLite database (groceries: honey, oils, nuts, seeds,
+    grains, tea, coffee, snacks, dairy alternatives) by keyword.
     Optionally filter by max_price, is_organic, and min_rating.
     Returns a JSON array of matching products including average_rating and review_count.
     """
@@ -146,9 +201,99 @@ def search_products(
 
 
 @tool
+def search_live_prices(
+    query: str,
+    country: str = "in",
+    max_price: Optional[float] = None,
+    verified_only: bool = True,
+) -> str:
+    """
+    Search real-world live product prices across verified online platforms (Amazon, Flipkart,
+    Nykaa, Croma, Myntra, Walmart, Target, Best Buy, etc.) via Google Shopping.
+    Use this whenever the user asks for real-world/live prices, price comparisons across stores,
+    or any product not found in the local demo grocery store (e.g. electronics, appliances,
+    beauty tools, clothing).
+    - country: two-letter country code ('in' for India/INR, 'us' for US/USD, 'uk' for UK/GBP).
+    - max_price: optional numeric maximum price in that country's currency.
+    - verified_only: if True, prioritizes major verified e-commerce platforms.
+    """
+    api_key = os.getenv("SERPER_API_KEY", "").strip()
+    if not api_key:
+        return json.dumps(
+            {
+                "error": (
+                    "Live web price search is not configured yet. "
+                    "Add SERPER_API_KEY to .env or Streamlit Secrets."
+                )
+            }
+        )
+
+    try:
+        resp = requests.post(
+            "https://google.serper.dev/shopping",
+            headers={
+                "X-API-KEY": api_key,
+                "Content-Type": "application/json",
+            },
+            json={
+                "q": query,
+                "gl": (country or "in").lower(),
+                "hl": "en",
+                "num": 20,
+            },
+            timeout=12,
+        )
+        resp.raise_for_status()
+        raw_items = resp.json().get("shopping", [])
+    except requests.RequestException as exc:
+        return json.dumps({"error": f"Failed to fetch live prices: {exc}"})
+
+    parsed = []
+    for item in raw_items:
+        price_str = item.get("price", "")
+        numeric_price = _parse_numeric_price(price_str)
+
+        if max_price is not None and numeric_price is not None and numeric_price > float(max_price):
+            continue
+
+        source = item.get("source", "Unknown Store")
+        parsed.append(
+            {
+                "title": item.get("title", ""),
+                "platform": source,
+                "verified_platform": _is_verified_merchant(source),
+                "price": price_str,
+                "numeric_price": numeric_price,
+                "rating": item.get("rating"),
+                "reviews": item.get("ratingCount"),
+                "delivery": item.get("delivery"),
+                "link": item.get("link", ""),
+            }
+        )
+
+    if verified_only:
+        verified_matches = [p for p in parsed if p["verified_platform"]]
+        results = verified_matches[:8] if verified_matches else parsed[:6]
+    else:
+        results = parsed[:8]
+
+    # Sort lowest price first when prices are available
+    results.sort(key=lambda x: x["numeric_price"] if x["numeric_price"] is not None else float("inf"))
+
+    return json.dumps(
+        {
+            "query": query,
+            "country": country.lower(),
+            "count": len(results),
+            "results": results,
+        }
+    )
+
+
+@tool
 def get_rating(product_id: int) -> str:
     """
-    Get the average customer rating and total review count for a single product by its integer ID.
+    Get the average customer rating and total review count for a single local store product by its integer ID.
     Returns a JSON object with: product_id, average_rating, review_count.
     """
     ensure_database()
@@ -159,8 +304,9 @@ def get_rating(product_id: int) -> str:
 @tool
 def checkout(product_id: int) -> str:
     """
-    Place an order for the given integer product ID. Saves the order to the database and returns
-    a confirmation message with the order ID, product name, and price.
+    Place an order for a local demo store product by its integer product ID.
+    Saves the order to SQLite and returns an order confirmation message.
+    Only use this for products from search_products (not external live-web links).
     """
     ensure_database()
     pid = int(product_id)
@@ -189,9 +335,8 @@ def checkout(product_id: int) -> str:
 @tool
 def describe_product_image(image_path: str) -> str:
     """
-    Analyze a product image and return its key attributes as a JSON object.
+    Analyze any uploaded product image and return its key attributes as a JSON object.
     Use this when the user uploads a photo of a product they are interested in.
-    The returned attributes can be used directly with search_products.
     """
     if not os.path.exists(image_path):
         return json.dumps(
@@ -221,8 +366,10 @@ def describe_product_image(image_path: str) -> str:
                 "text": (
                     "Look at this product image and extract its key attributes. "
                     "Return ONLY a JSON object with these fields:\n"
-                    "- product_type: what kind of product it is (e.g. honey, olive oil, oats)\n"
-                    "- search_query: a short keyword to search for it (e.g. 'honey', 'oats')\n"
+                    "- brand: visible brand name if readable, otherwise null\n"
+                    "- product_type: what kind of product it is (e.g. hair straightener, honey, running shoes)\n"
+                    "- search_query: the best concise shopping search query including brand/model if visible\n"
+                    "- is_grocery: true if this is food/drink/grocery, false otherwise\n"
                     "- is_organic: true if the label says organic, false if not, null if unclear\n"
                     "- description: one sentence describing the product"
                 ),
@@ -239,29 +386,35 @@ def describe_product_image(image_path: str) -> str:
 # Agent Factory
 # ---------------------------------------------------------------------------
 
-SYSTEM_PROMPT = """You are a helpful shopping assistant. Follow these rules strictly.
+SYSTEM_PROMPT = """You are ShopAgent AI, a helpful shopping assistant with access to BOTH:
+1. A local demo grocery store (search_products + checkout) containing honey, oils, nuts, seeds, grains, tea, coffee, snacks, and dairy alternatives.
+2. Live real-world price search across verified online platforms (search_live_prices) for ANY product on the market.
+
+Follow these rules strictly:
 
 IMAGE SEARCH — when the user provides an image path:
 1. Call describe_product_image with the path to identify the product.
-2. Call search_products using the returned search_query (and is_organic only if true or false; omit if null). If no results match with is_organic set, retry search_products with only search_query.
-3. Present the results using the BROWSING format below.
+2. If is_grocery is true, call search_products first. If no local match is found (or if is_grocery is false), immediately call search_live_prices with the extracted search_query so the user gets real-world prices across verified platforms.
 
-BROWSING — when the user describes what they want to buy:
-1. Call search_products ONCE with the appropriate query, max_price, is_organic, and min_rating filters. It already returns average_rating and review_count for every product, so you do not need to call get_rating separately unless the user specifically asks about one product's reviews.
-2. Present qualifying products as a numbered list. For each item use this exact format (plain text, no backticks, no code blocks, no bold, no italic):
+LOCAL STORE BROWSING — when the user asks for groceries from the demo store without asking for live external websites:
+1. Call search_products ONCE with query, max_price, is_organic, and min_rating.
+2. If no local products match, automatically call search_live_prices so you can still show real-world prices across verified stores.
+3. For local store matches, present a numbered list in this format (no backticks, no code blocks):
 
    #{number}. {name} (ID:{product_id}) — ${price} ★{rating} — {organic or non-organic}
 
-   Add a blank line between each product entry for readability. Always include (ID:X) so you can reference it later.
-3. If only one product qualifies, still show it in the list and ask: 'Would you like to order it? Just say yes or give me the number.'
-4. Do NOT call checkout at this stage.
+   Add a blank line between entries. Ask if they would like to order one. Do NOT call checkout yet.
 
-ORDERING — when the user confirms they want to buy (e.g. 'yes', 'sure', 'go ahead', 'order number 2', 'the first one', 'get me #3'):
-1. Look at your previous message to find the (ID:X) for the chosen product (if only one was listed and the user says 'yes', use that product's ID).
-2. Call checkout with that product_id (the number from (ID:X)).
-3. Confirm the order to the user in plain text.
+LIVE REAL-WORLD PRICE COMPARISON — when the user asks for live prices, compares stores (Amazon, Flipkart, etc.), searches for non-grocery items, or when local store search has no matches:
+1. Call search_live_prices. Default country to 'in' (India / INR) unless the user mentions USD, $, or another country (use 'us' for US, 'uk' for UK).
+2. Present the live results cleanly with: product title, verified platform name, exact live price returned by the tool, rating (if available), and a clickable markdown link [View on {platform}]({link}).
+3. Highlight the lowest price across the verified platforms.
+4. NEVER invent prices, ratings, or links — only report values returned by search_live_prices.
+5. Remind the user that external platform items are purchased directly via their store links (only local demo store items with an ID can be checked out in-app).
 
-Never place an order unless the user explicitly confirms. Never guess a product_id — always take it from the (ID:X) in your own previous message."""
+LOCAL ORDERING — when the user confirms they want to buy a local store item (e.g. 'yes', 'order #1'):
+1. Find the (ID:X) from your previous message and call checkout with that integer product_id.
+2. Never place an order without explicit confirmation and never guess a product_id."""
 
 
 def build_agent():
@@ -279,7 +432,7 @@ def build_agent():
 
     llm = ChatGroq(**llm_kwargs)
     return create_agent(
-        tools=[search_products, get_rating, checkout, describe_product_image],
+        tools=[search_products, search_live_prices, get_rating, checkout, describe_product_image],
         model=llm,
         system_prompt=SYSTEM_PROMPT,
     )
@@ -292,7 +445,7 @@ if __name__ == "__main__":
             "messages": [
                 {
                     "role": "user",
-                    "content": "I want to buy organic honey with 4.5+ rating and less than $20 price.",
+                    "content": "Compare live prices for a Philips hair straightener across verified stores in India.",
                 }
             ]
         }

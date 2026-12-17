@@ -10,7 +10,7 @@ from shopping_agent import build_agent, extract_text, get_recent_orders
 # ---------------------------------------------------------------------------
 st.set_page_config(page_title="ShopAgent AI — Shopping Assistant", page_icon="🛒", layout="wide")
 
-for secret_key in ("GROQ_API_KEY", "GROQ_TEXT_MODEL", "GROQ_VISION_MODEL"):
+for secret_key in ("GROQ_API_KEY", "GROQ_TEXT_MODEL", "GROQ_VISION_MODEL", "SERPER_API_KEY"):
     try:
         if secret_key in st.secrets and not os.getenv(secret_key):
             os.environ[secret_key] = str(st.secrets[secret_key])
